@@ -159,6 +159,10 @@ this hardware.
 
 ## Order of operations
 
+**The short version:** `sudo bash apply-fix.sh --dry-run` then `sudo bash apply-fix.sh`.
+That script does everything below, idempotently, with backups and rollback. The
+manual sequence is kept here for when you want to do it by hand or understand it.
+
 ```bash
 # 1. audit first — capture the "before" state
 sudo bash audit-kvm8.sh | tee kvm8-audit-before.txt
