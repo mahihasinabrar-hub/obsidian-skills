@@ -61,6 +61,19 @@ cgroup_file() {  # $1 = filename, echoes first match
   return 1
 }
 
+# pids_val <pids.max|pids.current> — authoritative read that works whether this
+# script runs on the true host OR inside a sibling/agent container that only has
+# the docker socket mounted (where /sys/fs/cgroup shows OUR cgroup, not the
+# target's). Host cgroup first: it needs no fork, so it still works when the
+# target container is at its PID ceiling and `docker exec` itself would fail.
+pids_val() {
+  local f v
+  if f=$(cgroup_file "$1"); then cat "$f"; return 0; fi
+  v=$(docker exec "$CONTAINER" sh -c "cat /sys/fs/cgroup/$1 2>/dev/null || cat /sys/fs/cgroup/pids/$1 2>/dev/null" 2>/dev/null)
+  [ -n "$v" ] && { echo "$v"; return 0; }
+  echo "?"; return 1
+}
+
 # ─────────────────────────────────────────── where does 256 come from?
 say "Diagnosing the source of the cap"
 
@@ -70,9 +83,10 @@ printf '  HostConfig.PidsLimit      : %s\n' "${HC:-unset}"
 DEF=$(grep -oE '"default-pids-limit"[[:space:]]*:[[:space:]]*[0-9-]+' /etc/docker/daemon.json 2>/dev/null | grep -oE '[0-9-]+$')
 printf '  daemon.json default       : %s\n' "${DEF:-not set}"
 
-PMAX_F=$(cgroup_file pids.max) && PMAX=$(cat "$PMAX_F") || PMAX="?"
-PCUR_F=$(cgroup_file pids.current) && PCUR=$(cat "$PCUR_F") || PCUR="?"
-printf '  cgroup pids.max           : %s   (%s)\n' "$PMAX" "${PMAX_F:-path not found}"
+PMAX=$(pids_val pids.max)
+PCUR=$(pids_val pids.current)
+SRC=$(cgroup_file pids.max >/dev/null 2>&1 && echo "host cgroup" || echo "via docker exec")
+printf '  cgroup pids.max           : %s   (read: %s)\n' "$PMAX" "$SRC"
 printf '  cgroup pids.current       : %s\n' "$PCUR"
 
 echo
@@ -120,7 +134,7 @@ else
   run "docker update --pids-limit $TARGET '$CONTAINER'"
   if [ "$DRY_RUN" = 0 ]; then
     sleep 1
-    NEW=$(cgroup_file pids.max >/dev/null && cat "$(cgroup_file pids.max)") || NEW="?"
+    NEW=$(pids_val pids.max)
     if [ "$NEW" = "$TARGET" ] || [ "$NEW" = "max" ]; then
       ok "cgroup pids.max is now $NEW"
     else
@@ -167,8 +181,8 @@ fi
 
 # ─────────────────────────────────────────── result
 say "Result"
-FINAL=$(cgroup_file pids.max >/dev/null 2>&1 && cat "$(cgroup_file pids.max)" 2>/dev/null) || FINAL="?"
-CURN=$(cgroup_file pids.current >/dev/null 2>&1 && cat "$(cgroup_file pids.current)" 2>/dev/null) || CURN="?"
+FINAL=$(pids_val pids.max)
+CURN=$(pids_val pids.current)
 printf '  pids.current / pids.max = %s / %s\n' "$CURN" "$FINAL"
 if [ "$DRY_RUN" = 1 ]; then
   echo "  (dry run — nothing changed)"

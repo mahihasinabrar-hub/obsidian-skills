@@ -7,6 +7,31 @@ was the repository attached to the session. Move it to an infra repo when there 
 
 ---
 
+## Run it now (one paste)
+
+```bash
+sudo bash -c 'cd /tmp && rm -rf kvm8fix && \
+  git clone -q -b claude/hostinger-kvm-docker-pid-limit-odnyvj \
+    https://github.com/mahihasinabrar-hub/obsidian-skills.git kvm8fix && \
+  cd kvm8fix/ops/hostinger-kvm8 && bash fix-hermes-pids.sh --dry-run'
+```
+
+That only diagnoses. Drop `--dry-run` to apply.
+
+**You may not need a shell for this.** If the Docker socket is mounted into the
+Hermes container (`-v /var/run/docker.sock:/var/run/docker.sock`), Hermes can run
+the whole thing itself from Telegram — the scripts read the target container
+through the docker API, not through their own `/sys/fs/cgroup`, so they work from
+a sibling container. Check with:
+
+```bash
+docker inspect hermes --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}' | grep docker.sock
+```
+
+If that prints a path, paste the block above to Hermes instead of running it yourself.
+
+---
+
 ## Which problem do you have?
 
 | | Problem A | Problem B |
