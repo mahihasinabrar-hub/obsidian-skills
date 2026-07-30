@@ -1,59 +1,87 @@
 # ops/hostinger-kvm8
 
-Fix for PID/memory exhaustion on the KVM8 Ollama host that backs the Hermes agent.
+Fixes for the two **separate** resource problems behind the Hermes agent failures.
 
-**This is unrelated to the Obsidian skills in this repo.** It lives here only
-because this was the repository attached to the session where the work was done.
-Move it to the Hermes/infra repo when there is one.
+**Unrelated to the Obsidian skills in this repo** — it lives here only because this
+was the repository attached to the session. Move it to an infra repo when there is one.
 
-## Do this
+---
 
-On **KVM8**, as root:
+## Which problem do you have?
+
+| | Problem A | Problem B |
+| --- | --- | --- |
+| **Host** | KVM8 (Ollama box) | KVM2 / wherever the Hermes container runs |
+| **Symptom** | Ollama OOM-killed, restart loop, exit 137 | `can't start new thread`, fork errors |
+| **Cause** | KV cache × concurrency > 32 GB RAM | container `pids.max=256` + leaked processes |
+| **Fix** | `apply-fix.sh` | `fix-hermes-pids.sh` + `reap-stale-procs.sh` |
+
+They are independent. **If Hermes now uses `ollama-cloud` / `kimi-k2.7-code:cloud`,
+Problem A is dormant** for that workflow — inference happens off your hardware — but
+it will bite again the moment you point Hermes back at local KVM8 inference.
+
+---
+
+## Problem B — Hermes container PID cap (the live one)
+
+Run on the **host** that runs the Hermes container, as root:
 
 ```bash
-git clone <this-repo> && cd ops/hostinger-kvm8
-
-sudo bash apply-fix.sh --dry-run    # prints every change, touches nothing
-sudo bash apply-fix.sh              # applies, verifies, rolls back on failure
+sudo bash fix-hermes-pids.sh --dry-run   # diagnose: where does 256 come from?
+sudo bash fix-hermes-pids.sh             # raise to 4096, live, no restart
+sudo bash reap-stale-procs.sh            # list leaked processes
+sudo bash reap-stale-procs.sh --install  # reaper timer, every 15 min
 ```
 
-`--dry-run` is genuinely non-mutating (verified). The real run backs up everything
-it touches to `/var/backups/kvm8-fix-<timestamp>/` first.
+**No restart is needed to raise the cap.** `docker update --pids-limit` applies to the
+running cgroup immediately, so the Hermes session survives. Only `--with-init` (which
+adds a zombie-reaping PID 1) requires a recreate.
 
-Then from **KVM2**:
+`pids.max=256` is **not** a Docker default — Docker ships unlimited. Something set it
+explicitly, and `--dry-run` tells you which of the three possible sources it was:
+the container's own config, `default-pids-limit` in `/etc/docker/daemon.json`, or an
+inherited parent cgroup. Only the last one is potentially outside your control.
+
+Raising the cap without running the reaper only buys a bigger bucket. The leak —
+orphaned Brave/Xvfb, serveo tunnels, unreaped zombies — is what fills it. Zombies in
+particular cannot be killed at all; they need `init: true` on the service.
+
+## Problem A — Ollama memory on KVM8
 
 ```bash
-hermes doctor && hermes chat -q "Reply with the single word OK"
+sudo bash apply-fix.sh --dry-run
+sudo bash apply-fix.sh
 ```
+
+See `RUNBOOK.md` for the KV-cache arithmetic. Short version: at
+`OLLAMA_CONTEXT_LENGTH=65536`, a 32B model needs 16 GiB of KV cache *per parallel
+slot* on top of ~20 GiB of weights, and Ollama auto-picks up to 4 slots and 3 loaded
+models unless told otherwise.
+
+---
 
 ## Files
 
-| File | What it is |
-| --- | --- |
-| `apply-fix.sh` | **One-command fix.** Idempotent, backs up, verifies, rolls back. |
-| `RUNBOOK.md` | Root-cause analysis and the arithmetic. Read if you want the why. |
-| `audit-kvm8.sh` | Read-only diagnostic. Changes nothing. Run it for a before/after. |
-| `docker-compose.kvm8.yml` | The bounded compose `apply-fix.sh` installs. |
-| `skill-patch/ollama-remote-backend/SKILL.md` | Corrected skill — see below. |
+| File | Host | What it is |
+| --- | --- | --- |
+| `fix-hermes-pids.sh` | Hermes host | Raise the container PID cap live, find where the cap came from, persist to compose. |
+| `reap-stale-procs.sh` | Hermes host | Kill leaked browsers/tunnels; install a 15-min timer. Lists by default, `--kill` to act. |
+| `apply-fix.sh` | KVM8 | One-command Ollama memory/PID fix with rollback. |
+| `audit-kvm8.sh` | KVM8 | Read-only diagnostic. |
+| `docker-compose.kvm8.yml` | KVM8 | The bounded compose `apply-fix.sh` installs. |
+| `RUNBOOK.md` | — | Root-cause analysis and arithmetic for Problem A. |
+| `skill-patch/ollama-remote-backend/SKILL.md` | — | Corrected skill (see below). |
 
-## The skill patch matters
+Every script supports `--dry-run` and is safe to run repeatedly.
 
-The `ollama-remote-backend` skill's canonical compose **omits
-`OLLAMA_NUM_PARALLEL` and `OLLAMA_MAX_LOADED_MODELS`**, and its model table is
-written for a 24–48 GB GPU box. Following it on this CPU-only 32 GB host is what
-produced the OOM/restart loop in the first place. Fixing the server without
-fixing the skill means the next rebuild reintroduces the bug:
+## The skill patch
+
+The `ollama-remote-backend` skill's canonical compose omits `OLLAMA_NUM_PARALLEL`
+and `OLLAMA_MAX_LOADED_MODELS`, and its model table assumes a 24–48 GB GPU box.
+Following it on a CPU-only 32 GB host is what produced Problem A. Fix the skill or
+the next rebuild reintroduces it:
 
 ```bash
 cp -r skill-patch/ollama-remote-backend ~/.hermes/skills/
-# and wherever your Claude skills live, e.g. ~/.claude/skills/
-```
-
-## Options
-
-```bash
-sudo MODEL=qwen3-coder:30b bash apply-fix.sh   # different model
-sudo SKIP_MODEL=1 bash apply-fix.sh            # keep installed models
-sudo SKIP_HOST_LIMITS=1 bash apply-fix.sh      # containers only, no sysctl/systemd
-sudo STACK_DIR=/opt/ai bash apply-fix.sh       # if autodetect fails
+cp -r skill-patch/ollama-remote-backend ~/.claude/skills/
 ```
